@@ -1,19 +1,39 @@
 name: 03-build-chromium
 on:
   workflow_dispatch:
+    inputs:
+      segment:
+        description: "Build segment; auto-increments until the build completes"
+        required: true
+        default: 1
+        type: number
 permissions:
   contents: read
+  actions: write
 concurrency:
   group: 03-build-chromium
   cancel-in-progress: false
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 360
     env:
       DEPOT_TOOLS_METRICS: "0"
       GIT_TERMINAL_PROMPT: "0"
+      CCACHE_DIR: /home/runner/.ccache
+      CCACHE_BASEDIR: /home/runner/chromium
+      CCACHE_MAXSIZE: "8G"
+      CCACHE_COMPRESS: "true"
     steps:
+      - name: Validate segment
+        env:
+          SEGMENT: ${{ inputs.segment }}
+        run: |
+          case "$SEGMENT" in
+            ''|*[!0-9]*) echo "::error::segment must be a positive integer, got: $SEGMENT"; exit 1 ;;
+          esac
+          if [ "$SEGMENT" -lt 1 ]; then echo "::error::segment must be >= 1"; exit 1; fi
+          echo "Segment: $SEGMENT"
       - uses: actions/checkout@v4
       - name: Free disk
         run: |
@@ -24,6 +44,28 @@ jobs:
           FREE_GB=$(df -BG / | awk 'NR==2 {gsub("G","",$4); print $4}')
           echo "FREE_GB_AFTER_CLEANUP=${FREE_GB}" >> "$GITHUB_ENV"
           if [ "${FREE_GB}" -lt 70 ]; then echo "::error::disk too small"; exit 1; fi
+      - name: Install ccache
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ccache
+          fi
+          mkdir -p "$CCACHE_DIR"
+          ccache --version
+      - name: Restore ccache
+        id: restore-ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/.ccache
+          key: ccache-03-build-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.segment }}
+          restore-keys: |
+            ccache-03-build-
+      - name: Prepare ccache
+        run: |
+          mkdir -p "$CCACHE_DIR"
+          ccache --zero-stats || true
+          ccache --show-stats || true
+          du -sh "$CCACHE_DIR" || true
       - name: depot_tools
         run: |
           git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
@@ -39,24 +81,72 @@ jobs:
       - name: GN gen
         run: |
           cd "$HOME/chromium/src"
-          gn gen out/YT --args='target_os="android" target_cpu="arm64" is_debug=false is_official_build=true symbol_level=0 blink_symbol_level=0 v8_symbol_level=0 proprietary_codecs=true ffmpeg_branding="Chrome" enable_nacl=false use_remoteexec=false chrome_pgo_phase=0 v8_enable_builtins_profiling=false'
-      - name: Build
+          gn gen out/YT --args='target_os="android" target_cpu="arm64" is_debug=false is_official_build=true symbol_level=0 blink_symbol_level=0 v8_symbol_level=0 use_sysroot=true is_component_build=false chrome_pgo_phase=0 v8_enable_builtins_profiling=false cc_wrapper="ccache"'
+      - name: Build (segment ${{ inputs.segment }})
+        id: build
+        env:
+          SEGMENT: ${{ inputs.segment }}
         run: |
-          set -o pipefail
           cd "$HOME/chromium/src"
           START=$(date +%s)
-          autoninja -C out/YT content_shell_apk 2>&1 | tee "$HOME/build.log" | tail -n 100
+          set +e
+          timeout --signal=TERM --kill-after=60s 14400 autoninja -C out/YT content_shell_apk > "$HOME/build.log" 2>&1
+          BUILD_EXIT=$?
+          if [ "$BUILD_EXIT" -eq 124 ]; then
+            pkill -TERM -x ninja || true
+            sleep 15
+            pkill -KILL -x ninja || true
+            sleep 5
+          fi
+          tail -n 100 "$HOME/build.log"
           echo "BUILD_SECONDS=$(( $(date +%s) - START ))" >> "$GITHUB_ENV"
-          ls -lh out/YT/apks/ || find out/YT -maxdepth 3 -name "*.apk" -ls
+          echo "BUILD_EXIT_CODE=${BUILD_EXIT}" >> "$GITHUB_ENV"
+          echo "exit_code=${BUILD_EXIT}" >> "$GITHUB_OUTPUT"
+          if [ "$BUILD_EXIT" -eq 0 ]; then
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+            echo "BUILD_COMPLETE=true" >> "$GITHUB_ENV"
+            ls -lh out/YT/apks/ || find out/YT -maxdepth 3 -name "*.apk" -ls
+          elif [ "$BUILD_EXIT" -eq 124 ]; then
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+            echo "BUILD_COMPLETE=false" >> "$GITHUB_ENV"
+            echo "::notice::Build segment $SEGMENT hit the 14400s timeout; saving ccache and triggering the next segment."
+          else
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+            echo "BUILD_COMPLETE=false" >> "$GITHUB_ENV"
+            echo "::error::Build failed with exit code $BUILD_EXIT"
+          fi
+          ccache --show-stats || true
+      - name: Save ccache
+        if: always() && steps.restore-ccache.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/.ccache
+          key: ccache-03-build-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.segment }}
+      - name: Trigger next segment
+        if: steps.build.outputs.complete == 'false' && steps.build.outputs.exit_code == '124'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEGMENT: ${{ inputs.segment }}
+        run: |
+          NEXT_SEGMENT=$((10#$SEGMENT + 1))
+          echo "::notice::Triggering build segment $NEXT_SEGMENT"
+          gh workflow run 03-build.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f segment="$NEXT_SEGMENT"
+      - name: Fail on build error
+        if: steps.build.outputs.complete == 'false' && steps.build.outputs.exit_code != '124'
+        env:
+          BUILD_EXIT: ${{ steps.build.outputs.exit_code }}
+        run: |
+          echo "::error::Build failed with exit code $BUILD_EXIT; not triggering another segment."
+          exit "$BUILD_EXIT"
       - name: Collect
-        if: success()
+        if: steps.build.outputs.complete == 'true'
         run: |
           mkdir -p "$HOME/artifacts"
           find "$HOME/chromium/src/out/YT" -maxdepth 3 -name "*.apk" -exec cp -v {} "$HOME/artifacts/" \;
           ls -lh "$HOME/artifacts/"
           ls "$HOME/artifacts"/*.apk >/dev/null 2>&1 || { echo "::error::no APK collected"; exit 1; }
       - uses: actions/upload-artifact@v4
-        if: success()
+        if: steps.build.outputs.complete == 'true'
         with:
           name: youtube-lite-chromium-content-shell
           path: /home/runner/artifacts/*.apk
@@ -64,7 +154,11 @@ jobs:
           retention-days: 7
       - name: Summary
         if: always()
+        env:
+          SEGMENT: ${{ inputs.segment }}
         run: |
           echo "## 03-build" >> "$GITHUB_STEP_SUMMARY"
+          echo "- segment ${SEGMENT} complete ${BUILD_COMPLETE:-?} build exit ${BUILD_EXIT_CODE:-?}" >> "$GITHUB_STEP_SUMMARY"
           echo "- free after cleanup ${FREE_GB_AFTER_CLEANUP:-?}GB fetch ${FETCH_SECONDS:-?}s build ${BUILD_SECONDS:-?}s" >> "$GITHUB_STEP_SUMMARY"
+          ccache --show-stats >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
           df -h / >> "$GITHUB_STEP_SUMMARY"
