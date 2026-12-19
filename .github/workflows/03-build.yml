@@ -30,6 +30,7 @@ jobs:
           echo "$HOME/depot_tools" >> "$GITHUB_PATH"
       - name: Fetch
         run: |
+          set -o pipefail
           mkdir -p "$HOME/chromium"; cd "$HOME/chromium"
           START=$(date +%s)
           fetch --no-history android 2>&1 | tee "$HOME/fetch.log" | tail -n 50
@@ -41,6 +42,7 @@ jobs:
           gn gen out/YT --args='target_os="android" target_cpu="arm64" is_debug=false is_official_build=true symbol_level=0 blink_symbol_level=0 v8_symbol_level=0 proprietary_codecs=true ffmpeg_branding="Chrome" enable_nacl=false use_remoteexec=false'
       - name: Build
         run: |
+          set -o pipefail
           cd "$HOME/chromium/src"
           START=$(date +%s)
           autoninja -C out/YT content_shell_apk 2>&1 | tee "$HOME/build.log" | tail -n 100
@@ -52,11 +54,13 @@ jobs:
           mkdir -p "$HOME/artifacts"
           find "$HOME/chromium/src/out/YT" -maxdepth 3 -name "*.apk" -exec cp -v {} "$HOME/artifacts/" \;
           ls -lh "$HOME/artifacts/"
+          ls "$HOME/artifacts"/*.apk >/dev/null 2>&1 || { echo "::error::no APK collected"; exit 1; }
       - uses: actions/upload-artifact@v4
         if: success()
         with:
           name: youtube-lite-chromium-content-shell
-          path: ~/artifacts/*.apk
+          path: /home/runner/artifacts/*.apk
+          if-no-files-found: error
           retention-days: 7
       - name: Summary
         if: always()
