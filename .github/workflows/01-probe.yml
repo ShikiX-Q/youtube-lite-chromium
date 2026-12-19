@@ -1,0 +1,43 @@
+name: 01-probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Probe environment
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Probe runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "repo: ${GITHUB_REPOSITORY}"
+          echo "ref: ${GITHUB_REF}"
+          echo "sha: ${GITHUB_SHA}"
+          uname -a
+          pwd
+          ls -la
+
+      - name: Probe Chromium availability
+        shell: bash
+        run: |
+          set -u
+          for bin in chromium chromium-browser google-chrome google-chrome-stable; do
+            if command -v "$bin" >/dev/null 2>&1; then
+              echo "found: $bin -> $(command -v "$bin")"
+              "$bin" --version || true
+            else
+              echo "missing: $bin"
+            fi
+          done
+          echo "probe complete"
