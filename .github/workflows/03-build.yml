@@ -1,0 +1,66 @@
+name: 03-build-chromium
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: 03-build-chromium
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      DEPOT_TOOLS_METRICS: "0"
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/local/share/powershell /usr/share/swift || true
+          sudo apt-get clean || true
+          docker system prune -af || true
+          df -h /
+          FREE_GB=$(df -BG / | awk 'NR==2 {gsub("G","",$4); print $4}')
+          echo "FREE_GB_AFTER_CLEANUP=${FREE_GB}" >> "$GITHUB_ENV"
+          if [ "${FREE_GB}" -lt 70 ]; then echo "::error::disk too small"; exit 1; fi
+      - name: depot_tools
+        run: |
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
+          echo "$HOME/depot_tools" >> "$GITHUB_PATH"
+      - name: Fetch
+        run: |
+          mkdir -p "$HOME/chromium"; cd "$HOME/chromium"
+          START=$(date +%s)
+          fetch --no-history android 2>&1 | tee "$HOME/fetch.log" | tail -n 50
+          echo "FETCH_SECONDS=$(( $(date +%s) - START ))" >> "$GITHUB_ENV"
+          df -h /
+      - name: GN gen
+        run: |
+          cd "$HOME/chromium/src"
+          gn gen out/YT --args='target_os="android" target_cpu="arm64" is_debug=false is_official_build=true symbol_level=0 blink_symbol_level=0 v8_symbol_level=0 proprietary_codecs=true ffmpeg_branding="Chrome" enable_nacl=false use_remoteexec=false'
+      - name: Build
+        run: |
+          cd "$HOME/chromium/src"
+          START=$(date +%s)
+          autoninja -C out/YT content_shell_apk 2>&1 | tee "$HOME/build.log" | tail -n 100
+          echo "BUILD_SECONDS=$(( $(date +%s) - START ))" >> "$GITHUB_ENV"
+          ls -lh out/YT/apks/ || find out/YT -maxdepth 3 -name "*.apk" -ls
+      - name: Collect
+        if: success()
+        run: |
+          mkdir -p "$HOME/artifacts"
+          find "$HOME/chromium/src/out/YT" -maxdepth 3 -name "*.apk" -exec cp -v {} "$HOME/artifacts/" \;
+          ls -lh "$HOME/artifacts/"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: youtube-lite-chromium-content-shell
+          path: ~/artifacts/*.apk
+          retention-days: 7
+      - name: Summary
+        if: always()
+        run: |
+          echo "## 03-build" >> "$GITHUB_STEP_SUMMARY"
+          echo "- free after cleanup ${FREE_GB_AFTER_CLEANUP:-?}GB fetch ${FETCH_SECONDS:-?}s build ${BUILD_SECONDS:-?}s" >> "$GITHUB_STEP_SUMMARY"
+          df -h / >> "$GITHUB_STEP_SUMMARY"
