@@ -125,7 +125,7 @@ jobs:
           cd ~/chromium/src
           gn gen out/Release --args="$GN_ARGS"
           ninja -C out/Release -n -v content_shell_apk > /tmp/dryrun.txt 2>&1 || true
-          grep -oE -- '-o [^ ]+\.o' /tmp/dryrun.txt | awk '{print $2}' | sort -u > /tmp/all-objects.txt
+          grep -oE -- "-o '?[^ ]+\.o" /tmp/dryrun.txt | awk '{print $2}' | sed "s/^'//" | sort -u > /tmp/all-objects.txt
           awk -v s="${{ matrix.shard }}" 'NR % 8 == s' /tmp/all-objects.txt > /tmp/shard-objects.txt
           echo "total objects: $(wc -l < /tmp/all-objects.txt), shard ${{ matrix.shard }} objects: $(wc -l < /tmp/shard-objects.txt)"
           echo "Shard ${{ matrix.shard }}: $(wc -l < /tmp/shard-objects.txt) of $(wc -l < /tmp/all-objects.txt) objects" >> "$GITHUB_STEP_SUMMARY"
