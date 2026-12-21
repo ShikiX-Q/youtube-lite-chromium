@@ -37,7 +37,7 @@ env:
   SCCACHE_DIR: /home/runner/.cache/sccache
   SCCACHE_CACHE_SIZE: 12G
   SCCACHE_IDLE_TIMEOUT: "0"
-  GN_ARGS: 'target_os="android" target_cpu="arm64" is_official_build=true is_debug=false symbol_level=0 blink_symbol_level=0 enable_nacl=false cc_wrapper="sccache" use_remoteexec=false treat_warnings_as_errors=false chrome_pgo_phase=0 use_clang_modules=false clang_use_chrome_plugins=false enable_extensions=false'
+  GN_ARGS: 'target_os="android" target_cpu="arm64" is_official_build=true is_debug=false symbol_level=0 blink_symbol_level=0 enable_nacl=false cc_wrapper="sccache" use_remoteexec=false treat_warnings_as_errors=false chrome_pgo_phase=0 use_clang_modules=false clang_use_chrome_plugins=false enable_extensions=false enable_pdf=false enable_plugins=false enable_printing=false enable_vr=false enable_arcore=false enable_cardboard=false enable_gvr_services=false'
 
 jobs:
   shard:
@@ -339,12 +339,40 @@ jobs:
           docker push "$img"
           echo "Pushed $img" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Repack slim + resign
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/artifacts"
+          if ! ls "$HOME"/artifacts/*.apk >/dev/null 2>&1; then
+            cp /tmp/ContentShell.apk "$HOME/artifacts/ContentShell.apk"
+          fi
+          APK="$(ls "$HOME"/artifacts/*.apk | head -n 1)"
+          echo "Repacking $APK"
+          python3 "$GITHUB_WORKSPACE/patches/repack_slim.py" "$APK" /tmp/slim.apk
+          ZIPALIGN="$(find "$HOME/chromium/src/third_party/android_sdk" -name zipalign -type f | head -n 1)"
+          APKSIGNER="$(find "$HOME/chromium/src/third_party/android_sdk" -name apksigner -type f | head -n 1)"
+          if [ -z "$ZIPALIGN" ] || [ -z "$APKSIGNER" ]; then
+            echo "::error::zipalign/apksigner not found under $HOME/chromium/src/third_party/android_sdk (zipalign='$ZIPALIGN' apksigner='$APKSIGNER')"
+            exit 1
+          fi
+          chmod +x "$ZIPALIGN" "$APKSIGNER" || true
+          "$ZIPALIGN" -f 4 /tmp/slim.apk /tmp/aligned.apk
+          rm -f /tmp/debug.keystore
+          keytool -genkeypair -keystore /tmp/debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          "$APKSIGNER" sign --ks /tmp/debug.keystore --ks-pass pass:android --key-pass pass:android --out "$HOME/artifacts/YouTubeLite-slim.apk" /tmp/aligned.apk
+          "$APKSIGNER" verify --verbose "$HOME/artifacts/YouTubeLite-slim.apk"
+          if [ "$APK" != "$HOME/artifacts/YouTubeLite-slim.apk" ]; then
+            rm -f "$APK"
+          fi
+          rm -f "$HOME/artifacts/ContentShell.apk"
+          ls -lh "$HOME/artifacts"
       - name: Upload ContentShell APK artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: content-shell-apk-${{ inputs.revision }}
-          path: /tmp/ContentShell.apk
+          path: ~/artifacts/YouTubeLite-slim.apk
           if-no-files-found: warn
           retention-days: 30
 
