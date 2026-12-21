@@ -32,7 +32,7 @@ env:
   SCCACHE_DIR: /home/runner/.cache/sccache
   SCCACHE_CACHE_SIZE: 12G
   SCCACHE_IDLE_TIMEOUT: "0"
-  GN_ARGS: 'target_os="android" target_cpu="arm64" is_official_build=true is_debug=false symbol_level=0 blink_symbol_level=0 enable_nacl=false cc_wrapper="sccache" use_remoteexec=false treat_warnings_as_errors=false chrome_pgo_phase=0'
+  GN_ARGS: 'target_os="android" target_cpu="arm64" is_official_build=true is_debug=false symbol_level=0 blink_symbol_level=0 enable_nacl=false cc_wrapper="sccache" use_remoteexec=false treat_warnings_as_errors=false chrome_pgo_phase=0 use_clang_modules=false clang_use_chrome_plugins=false'
 
 jobs:
   shard:
@@ -131,6 +131,16 @@ jobs:
           echo "Shard ${{ matrix.shard }}: $(wc -l < /tmp/shard-objects.txt) of $(wc -l < /tmp/all-objects.txt) objects" >> "$GITHUB_STEP_SUMMARY"
           test -s /tmp/shard-objects.txt
           head -5 /tmp/shard-objects.txt
+
+      - name: Guard against -fmodules breaking sccache
+        run: |
+          set -euo pipefail
+          if grep -m 1 -q -- '-fmodules' ~/chromium/src/out/Release/build.ninja; then
+            echo "::error::-fmodules still in build.ninja; sccache would cache nothing"
+            grep -m 1 -- '-fmodules' ~/chromium/src/out/Release/build.ninja | cut -c1-500
+            exit 1
+          fi
+          echo "No -fmodules in build.ninja; sccache caching guard passed"
 
       - name: Build shard objects (warm sccache)
         timeout-minutes: 270
@@ -269,6 +279,16 @@ jobs:
           cd ~/chromium/src
           gn gen out/Release --args="$GN_ARGS"
           gn args out/Release --list --short | head -50 || true
+
+      - name: Guard against -fmodules breaking sccache
+        run: |
+          set -euo pipefail
+          if grep -m 1 -q -- '-fmodules' ~/chromium/src/out/Release/build.ninja; then
+            echo "::error::-fmodules still in build.ninja; sccache would cache nothing"
+            grep -m 1 -- '-fmodules' ~/chromium/src/out/Release/build.ninja | cut -c1-500
+            exit 1
+          fi
+          echo "No -fmodules in build.ninja; sccache caching guard passed"
 
       - name: Build content_shell_apk
         timeout-minutes: 260
