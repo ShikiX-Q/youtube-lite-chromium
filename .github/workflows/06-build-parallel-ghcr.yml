@@ -115,7 +115,7 @@ jobs:
             exit 1
           fi
           cd src
-          ./build/install-build-deps-android.sh --no-prompt 2>&1 | tail -n 20
+          if [ -x ./build/install-build-deps-android.sh ]; then ./build/install-build-deps-android.sh --no-prompt; else ./build/install-build-deps.sh --android --no-prompt; fi 2>&1 | tail -n 20
           df -h / | tail -1
 
       - name: GN gen and compute shard object list
@@ -259,7 +259,7 @@ jobs:
             exit 1
           fi
           cd src
-          ./build/install-build-deps-android.sh --no-prompt 2>&1 | tail -n 20
+          if [ -x ./build/install-build-deps-android.sh ]; then ./build/install-build-deps-android.sh --no-prompt; else ./build/install-build-deps.sh --android --no-prompt; fi 2>&1 | tail -n 20
           df -h / | tail -1
 
       - name: GN gen (official args)
