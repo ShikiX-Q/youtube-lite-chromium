@@ -1,0 +1,48 @@
+name: 06a GHCR cache roundtrip test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  roundtrip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create 100MB random file and build tiny image
+        run: |
+          dd if=/dev/urandom of=payload.bin bs=1M count=100
+          ls -lh payload.bin
+          stat -c%s payload.bin
+          printf 'FROM alpine:3.20\nCOPY payload.bin /payload.bin\n' > Dockerfile
+          cat Dockerfile
+          docker build -t ghcr.io/shikix-q/yt-cache-test:latest .
+          docker images ghcr.io/shikix-q/yt-cache-test:latest
+
+      - name: Push image to GHCR
+        run: |
+          time docker push ghcr.io/shikix-q/yt-cache-test:latest
+
+      - name: Pull image back and verify size
+        run: |
+          docker rmi ghcr.io/shikix-q/yt-cache-test:latest
+          time docker pull ghcr.io/shikix-q/yt-cache-test:latest
+          docker images ghcr.io/shikix-q/yt-cache-test:latest
+          mkdir -p verify
+          id=$(docker create ghcr.io/shikix-q/yt-cache-test:latest true)
+          docker cp "$id:/payload.bin" verify/payload.bin
+          docker rm "$id"
+          ls -lh verify/payload.bin
+          size=$(stat -c%s verify/payload.bin)
+          echo "pulled payload size: $size bytes"
+          test "$size" -eq 104857600
+          echo "GHCR roundtrip OK: 100 MiB payload verified"
