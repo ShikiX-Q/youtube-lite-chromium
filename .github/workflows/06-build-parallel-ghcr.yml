@@ -37,7 +37,7 @@ env:
   SCCACHE_DIR: /home/runner/.cache/sccache
   SCCACHE_CACHE_SIZE: 12G
   SCCACHE_IDLE_TIMEOUT: "0"
-  GN_ARGS: 'target_os="android" target_cpu="arm64" is_official_build=true is_debug=false symbol_level=0 blink_symbol_level=0 enable_nacl=false cc_wrapper="sccache" use_remoteexec=false treat_warnings_as_errors=false chrome_pgo_phase=0 use_clang_modules=false clang_use_chrome_plugins=false'
+  GN_ARGS: 'target_os="android" target_cpu="arm64" is_official_build=true is_debug=false symbol_level=0 blink_symbol_level=0 enable_nacl=false cc_wrapper="sccache" use_remoteexec=false treat_warnings_as_errors=false chrome_pgo_phase=0 use_clang_modules=false clang_use_chrome_plugins=false enable_extensions=false'
 
 jobs:
   shard:
@@ -50,6 +50,7 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
+      - uses: actions/checkout@v4
       - name: Validate revision, free disk, install sccache, pull merged cache
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -129,6 +130,7 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/depot_tools:$PATH"
           cd ~/chromium/src
+          python3 "$GITHUB_WORKSPACE/patches/apply_stage4.py"
           gn gen out/Release --args="$GN_ARGS"
           ninja -C out/Release -n -v content_shell_apk > /tmp/dryrun.txt 2>&1 || true
           grep -oE -- "-o '?[^ ]+\.o" /tmp/dryrun.txt | awk '{print $2}' | sed "s/^'//" | sort -u > /tmp/all-objects.txt
@@ -194,6 +196,7 @@ jobs:
     env:
       SCCACHE_CACHE_SIZE: 24G
     steps:
+      - uses: actions/checkout@v4
       - name: Validate revision, free disk, install sccache, pull and merge shard caches
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -283,6 +286,7 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/depot_tools:$PATH"
           cd ~/chromium/src
+          python3 "$GITHUB_WORKSPACE/patches/apply_stage4.py"
           gn gen out/Release --args="$GN_ARGS"
           gn args out/Release --list --short | head -50 || true
 
