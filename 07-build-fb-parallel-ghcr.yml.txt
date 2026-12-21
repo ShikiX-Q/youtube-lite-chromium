@@ -1,0 +1,325 @@
+name: 07-build-fb-parallel-ghcr
+
+# Parallel Chromium build with sccache stored in GHCR images.
+# 8 shard jobs each compile a distinct 1/8 slice of the object files
+# needed by content_shell_apk and push their sccache directory as a
+# GHCR image. The link job pulls and merges all shard caches, builds
+# content_shell_apk (mostly cache hits + link), pushes the merged
+# cache image for the next run, and uploads the APK artifact.
+# This workflow is independent of 03-build; it does not stop or
+# modify any 03-build run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "Chromium stable tag (e.g. 153.0.8010.37) or 40-char commit hash"
+        required: true
+        default: "153.0.8010.37"
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+# No concurrency group: a cancelled run must not block the next dispatch.
+  # (removed)
+  # (removed)
+
+env:
+  REVISION: ${{ inputs.revision }}
+  CACHE_IMAGE: ghcr.io/shikix-q/youtube-lite-chromium-sccache
+  SCCACHE_DIR: /home/runner/.cache/sccache
+  SCCACHE_CACHE_SIZE: 12G
+  SCCACHE_IDLE_TIMEOUT: "0"
+  GN_ARGS: 'target_os="android" target_cpu="arm64" is_official_build=true is_debug=false symbol_level=0 blink_symbol_level=0 enable_nacl=false cc_wrapper="sccache" use_remoteexec=false treat_warnings_as_errors=false chrome_pgo_phase=0'
+
+jobs:
+  shard:
+    name: shard-${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - name: Validate revision, free disk, install sccache, pull merged cache
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$REVISION" =~ ^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|[0-9a-f]{40})$ ]]; then
+            echo "::error::revision must be a stable tag or 40-char hash: $REVISION"
+            exit 1
+          fi
+          echo "Shard ${{ matrix.shard }}/8 warming sccache for revision $REVISION" >> "$GITHUB_STEP_SUMMARY"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openjdk-17-jdk-headless > /dev/null
+          curl -fsSL https://github.com/mozilla/sccache/releases/download/v0.8.2/sccache-v0.8.2-x86_64-unknown-linux-musl.tar.gz -o /tmp/sccache.tar.gz
+          tar -xzf /tmp/sccache.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/sccache-v0.8.2-x86_64-unknown-linux-musl/sccache /usr/local/bin/sccache
+          sccache --version
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          mkdir -p "$SCCACHE_DIR"
+          img="$CACHE_IMAGE:merged-$REVISION"
+          if docker pull "$img"; then
+            cid="$(docker create "$img")"
+            docker cp "$cid:/cache/." "$SCCACHE_DIR/"
+            docker rm "$cid" > /dev/null
+            docker rmi "$img" > /dev/null || true
+            rm -f "$SCCACHE_DIR/.keep"
+            echo "Pulled merged cache $img" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No merged cache yet ($img); starting cold" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          sccache --start-server
+          df -h / | tail -1
+
+      - name: Fetch Chromium at revision and install build deps
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git ~/depot_tools
+          echo "$HOME/depot_tools" >> "$GITHUB_PATH"
+          export PATH="$HOME/depot_tools:$PATH"
+          mkdir -p ~/chromium && cd ~/chromium
+          printf '%s\n' 'solutions = [{' '  "name": "src",' '  "url": "https://chromium.googlesource.com/chromium/src.git",' '  "managed": False,' '  "custom_deps": {},' '  "custom_vars": {},' '}]' 'target_os = ["android"]' > .gclient
+          gclient sync --no-history --revision "src@$REVISION" --jobs 8 2>&1 | tail -n 80
+          head="$(git -C src rev-parse HEAD)"
+          expected=""
+          if [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+            expected="$REVISION"
+          elif git -C src rev-parse -q --verify "refs/tags/$REVISION^{commit}" > /dev/null; then
+            expected="$(git -C src rev-parse "refs/tags/$REVISION^{commit}")"
+          fi
+          if [ -z "$expected" ] || [ "$head" != "$expected" ]; then
+            echo "HEAD $head does not match revision $REVISION; fetching it explicitly"
+            if [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+              git -C src fetch --depth 1 origin "$REVISION"
+              expected="$REVISION"
+            else
+              git -C src fetch --depth 1 origin "refs/tags/$REVISION:refs/tags/$REVISION"
+              expected="$(git -C src rev-parse "refs/tags/$REVISION^{commit}")"
+            fi
+            if [ "$head" != "$expected" ]; then
+              git -C src checkout --detach "$expected"
+              gclient sync --no-history --jobs 8 2>&1 | tail -n 80
+            fi
+          fi
+          head="$(git -C src rev-parse HEAD)"
+          echo "Chromium HEAD: $head (revision $REVISION)"
+          echo "Chromium HEAD $head for revision $REVISION" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]] && [ "$head" != "$REVISION" ]; then
+            echo "::error::HEAD $head != requested revision $REVISION"
+            exit 1
+          fi
+          cd src
+          if [ -x ./build/install-build-deps-android.sh ]; then ./build/install-build-deps-android.sh --no-prompt; else ./build/install-build-deps.sh --android --no-prompt; fi 2>&1 | tail -n 20
+          df -h / | tail -1
+
+      - name: GN gen and compute shard object list
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/depot_tools:$PATH"
+          cd ~/chromium/src
+          gn gen out/Release --args="$GN_ARGS"
+          ninja -C out/Release -n -v content_shell_apk > /tmp/dryrun.txt 2>&1 || true
+          grep -oE -- "-o '?[^ ]+\.o" /tmp/dryrun.txt | awk '{print $2}' | sed "s/^'//" | sort -u > /tmp/all-objects.txt
+          awk -v s="${{ matrix.shard }}" 'NR % 8 == s' /tmp/all-objects.txt > /tmp/shard-objects.txt
+          echo "total objects: $(wc -l < /tmp/all-objects.txt), shard ${{ matrix.shard }} objects: $(wc -l < /tmp/shard-objects.txt)"
+          echo "Shard ${{ matrix.shard }}: $(wc -l < /tmp/shard-objects.txt) of $(wc -l < /tmp/all-objects.txt) objects" >> "$GITHUB_STEP_SUMMARY"
+          test -s /tmp/shard-objects.txt
+          head -5 /tmp/shard-objects.txt
+
+      - name: Build shard objects (warm sccache)
+        timeout-minutes: 270
+        continue-on-error: true
+        run: |
+          set +e
+          export PATH="$HOME/depot_tools:$PATH"
+          cd ~/chromium/src
+          xargs -a /tmp/shard-objects.txt -d '\n' env SISO_EXPERIMENTS=ignore-missing-targets autoninja -C out/Release -k 0
+          code=$?
+          sccache --show-stats || true
+          echo "Shard ${{ matrix.shard }} build exit code: $code" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: Push shard cache image to GHCR
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sccache --show-stats || true
+          sccache --stop-server || true
+          du -sh "$SCCACHE_DIR" || true
+          files="$(find "$SCCACHE_DIR" -type f 2>/dev/null | wc -l)"
+          if [ "$files" -eq 0 ]; then
+            echo "No sccache files; skipping shard cache push"
+            exit 0
+          fi
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          rm -rf /tmp/cache-image && mkdir -p /tmp/cache-image
+          mv "$SCCACHE_DIR" /tmp/cache-image/cache
+          touch /tmp/cache-image/cache/.keep
+          printf '%s\n' 'FROM scratch' 'LABEL org.opencontainers.image.source=https://github.com/${{ github.repository }}' "LABEL org.opencontainers.image.revision=$REVISION" 'COPY cache/ /cache/' > /tmp/cache-image/Dockerfile
+          img="$CACHE_IMAGE:shard-${{ matrix.shard }}-$REVISION"
+          docker build -t "$img" /tmp/cache-image
+          docker push "$img"
+          echo "Pushed $img" >> "$GITHUB_STEP_SUMMARY"
+
+  link:
+    name: link
+    needs: shard
+    if: always() && !cancelled()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      SCCACHE_CACHE_SIZE: 24G
+    steps:
+      - name: Validate revision, free disk, install sccache, pull and merge shard caches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$REVISION" =~ ^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|[0-9a-f]{40})$ ]]; then
+            echo "::error::revision must be a stable tag or 40-char hash: $REVISION"
+            exit 1
+          fi
+          echo "Link job for revision $REVISION" >> "$GITHUB_STEP_SUMMARY"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          if [ ! -f /swapfile ]; then
+            sudo fallocate -l 6G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile || true
+          fi
+          free -h
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openjdk-17-jdk-headless > /dev/null
+          curl -fsSL https://github.com/mozilla/sccache/releases/download/v0.8.2/sccache-v0.8.2-x86_64-unknown-linux-musl.tar.gz -o /tmp/sccache.tar.gz
+          tar -xzf /tmp/sccache.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/sccache-v0.8.2-x86_64-unknown-linux-musl/sccache /usr/local/bin/sccache
+          sccache --version
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          mkdir -p "$SCCACHE_DIR"
+          pulled=0
+          for tag in "merged-$REVISION" $(for i in $(seq 0 7); do echo "shard-$i-$REVISION"; done); do
+            img="$CACHE_IMAGE:$tag"
+            if docker pull "$img"; then
+              cid="$(docker create "$img")"
+              docker cp "$cid:/cache/." "$SCCACHE_DIR/"
+              docker rm "$cid" > /dev/null
+              docker rmi "$img" > /dev/null || true
+              pulled=$((pulled + 1))
+              echo "Merged $img"
+            else
+              echo "::warning::Cache image not found: $img"
+            fi
+          done
+          rm -f "$SCCACHE_DIR/.keep"
+          echo "Pulled and merged $pulled cache images" >> "$GITHUB_STEP_SUMMARY"
+          du -sh "$SCCACHE_DIR" || true
+          sccache --start-server
+          df -h / | tail -1
+
+      - name: Fetch Chromium at revision and install build deps
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git ~/depot_tools
+          echo "$HOME/depot_tools" >> "$GITHUB_PATH"
+          export PATH="$HOME/depot_tools:$PATH"
+          mkdir -p ~/chromium && cd ~/chromium
+          printf '%s\n' 'solutions = [{' '  "name": "src",' '  "url": "https://chromium.googlesource.com/chromium/src.git",' '  "managed": False,' '  "custom_deps": {},' '  "custom_vars": {},' '}]' 'target_os = ["android"]' > .gclient
+          gclient sync --no-history --revision "src@$REVISION" --jobs 8 2>&1 | tail -n 80
+          head="$(git -C src rev-parse HEAD)"
+          expected=""
+          if [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+            expected="$REVISION"
+          elif git -C src rev-parse -q --verify "refs/tags/$REVISION^{commit}" > /dev/null; then
+            expected="$(git -C src rev-parse "refs/tags/$REVISION^{commit}")"
+          fi
+          if [ -z "$expected" ] || [ "$head" != "$expected" ]; then
+            echo "HEAD $head does not match revision $REVISION; fetching it explicitly"
+            if [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+              git -C src fetch --depth 1 origin "$REVISION"
+              expected="$REVISION"
+            else
+              git -C src fetch --depth 1 origin "refs/tags/$REVISION:refs/tags/$REVISION"
+              expected="$(git -C src rev-parse "refs/tags/$REVISION^{commit}")"
+            fi
+            if [ "$head" != "$expected" ]; then
+              git -C src checkout --detach "$expected"
+              gclient sync --no-history --jobs 8 2>&1 | tail -n 80
+            fi
+          fi
+          head="$(git -C src rev-parse HEAD)"
+          echo "Chromium HEAD: $head (revision $REVISION)"
+          echo "Chromium HEAD $head for revision $REVISION" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]] && [ "$head" != "$REVISION" ]; then
+            echo "::error::HEAD $head != requested revision $REVISION"
+            exit 1
+          fi
+          cd src
+          if [ -x ./build/install-build-deps-android.sh ]; then ./build/install-build-deps-android.sh --no-prompt; else ./build/install-build-deps.sh --android --no-prompt; fi 2>&1 | tail -n 20
+          df -h / | tail -1
+
+      - name: GN gen (official args)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/depot_tools:$PATH"
+          cd ~/chromium/src
+          gn gen out/Release --args="$GN_ARGS"
+          gn args out/Release --list --short | head -50 || true
+
+      - name: Build content_shell_apk
+        timeout-minutes: 260
+        continue-on-error: true
+        run: |
+          set +e
+          export PATH="$HOME/depot_tools:$PATH"
+          cd ~/chromium/src
+          autoninja -C out/Release content_shell_apk
+          code=$?
+          sccache --show-stats || true
+          ls -lh out/Release/apks/ || true
+          cp -f out/Release/apks/ContentShell.apk /tmp/ContentShell.apk 2>/dev/null || true
+          echo "content_shell_apk build exit code: $code" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: Push merged cache image to GHCR
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sccache --show-stats || true
+          sccache --stop-server || true
+          du -sh "$SCCACHE_DIR" || true
+          files="$(find "$SCCACHE_DIR" -type f 2>/dev/null | wc -l)"
+          if [ "$files" -eq 0 ]; then
+            echo "No sccache files; skipping merged cache push"
+            exit 0
+          fi
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          rm -rf /tmp/cache-image && mkdir -p /tmp/cache-image
+          mv "$SCCACHE_DIR" /tmp/cache-image/cache
+          touch /tmp/cache-image/cache/.keep
+          printf '%s\n' 'FROM scratch' 'LABEL org.opencontainers.image.source=https://github.com/${{ github.repository }}' "LABEL org.opencontainers.image.revision=$REVISION" 'COPY cache/ /cache/' > /tmp/cache-image/Dockerfile
+          img="$CACHE_IMAGE:merged-$REVISION"
+          docker build -t "$img" /tmp/cache-image
+          docker push "$img"
+          echo "Pushed $img" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ContentShell APK artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: content-shell-apk-fb-${{ inputs.revision }}
+          path: /tmp/ContentShell.apk
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Verify APK
+        if: always()
+        run: |
+          ls -lh /tmp/ContentShell.apk
+          echo "APK built for revision $REVISION" >> "$GITHUB_STEP_SUMMARY"
