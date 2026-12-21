@@ -17,6 +17,11 @@ on:
         required: true
         default: "153.0.8010.37"
         type: string
+      link_only:
+        description: "Skip shards, reuse GHCR shard caches and run link only"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -36,6 +41,7 @@ env:
 
 jobs:
   shard:
+    if: ${{ !inputs.link_only }}
     name: shard-${{ matrix.shard }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
@@ -65,7 +71,7 @@ jobs:
           mkdir -p "$SCCACHE_DIR"
           img="$CACHE_IMAGE:merged-$REVISION"
           if docker pull "$img"; then
-            cid="$(docker create "$img")"
+            cid="$(docker create "$img" /bin/true)"
             docker cp "$cid:/cache/." "$SCCACHE_DIR/"
             docker rm "$cid" > /dev/null
             docker rmi "$img" > /dev/null || true
@@ -182,7 +188,7 @@ jobs:
   link:
     name: link
     needs: shard
-    if: always() && !cancelled()
+if: always() && !cancelled() && needs.shard.result != 'cancelled'
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -215,7 +221,7 @@ jobs:
           for tag in "merged-$REVISION" $(for i in $(seq 0 7); do echo "shard-$i-$REVISION"; done); do
             img="$CACHE_IMAGE:$tag"
             if docker pull "$img"; then
-              cid="$(docker create "$img")"
+              cid="$(docker create "$img" /bin/true)"
               docker cp "$cid:/cache/." "$SCCACHE_DIR/"
               docker rm "$cid" > /dev/null
               docker rmi "$img" > /dev/null || true
