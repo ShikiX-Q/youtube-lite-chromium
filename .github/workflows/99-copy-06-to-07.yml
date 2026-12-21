@@ -8,17 +8,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Copy 06 to 07 with fb renames only
+      - name: Copy 06 to 07 txt with fb renames only
         run: |
           set -eux
-          cp .github/workflows/06-build-parallel-ghcr.yml .github/workflows/07-build-fb-parallel-ghcr.yml
-          sed -i 's/^name: 06-build-parallel-ghcr/name: 07-build-fb-parallel-ghcr/' .github/workflows/07-build-fb-parallel-ghcr.yml
-          sed -i 's/content-shell-apk-/content-shell-apk-fb-/' .github/workflows/07-build-fb-parallel-ghcr.yml
-          echo '--- diff 06 vs 07 ---'
-          diff -u .github/workflows/06-build-parallel-ghcr.yml .github/workflows/07-build-fb-parallel-ghcr.yml || true
-          wc -l .github/workflows/06-build-parallel-ghcr.yml .github/workflows/07-build-fb-parallel-ghcr.yml
+          cp .github/workflows/06-build-parallel-ghcr.yml 07-build-fb-parallel-ghcr.yml.txt
+          sed -i 's/^name: 06-build-parallel-ghcr/name: 07-build-fb-parallel-ghcr/' 07-build-fb-parallel-ghcr.yml.txt
+          sed -i 's/content-shell-apk-/content-shell-apk-fb-/' 07-build-fb-parallel-ghcr.yml.txt
+          diff -u .github/workflows/06-build-parallel-ghcr.yml 07-build-fb-parallel-ghcr.yml.txt || true
+          wc -l .github/workflows/06-build-parallel-ghcr.yml 07-build-fb-parallel-ghcr.yml.txt
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add .github/workflows/07-build-fb-parallel-ghcr.yml
-          git commit -m 'Copy 06 workflow to 07 fb (rename workflow and artifact only)'
+          git add 07-build-fb-parallel-ghcr.yml.txt
+          git commit -m 'Exact copy of 06 workflow as 07 fb txt (rename workflow and artifact only)'
           git push
