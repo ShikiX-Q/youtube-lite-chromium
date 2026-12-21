@@ -65,6 +65,12 @@ def find_activity():
 def main():
     path = find_activity()
     text = path.read_text(encoding="utf-8")
+    ROOT = next((p for p in [Path.cwd(), Path.home() / "chromium" / "src", *path.parents] if (p / "content" / "shell" / "android").is_dir()), Path.cwd())
+    for mf in ROOT.glob("content/shell/android/**/AndroidManifest.xml"):
+        t = mf.read_text(errors="ignore")
+        if 'extractNativeLibs="false"' in t:
+            mf.write_text(t.replace('extractNativeLibs="false"', 'extractNativeLibs="true"'))
+            print(f"manifest extractNativeLibs=true {mf}")
     original = text
     if MARKER not in text:
         if ANCHOR not in text:
