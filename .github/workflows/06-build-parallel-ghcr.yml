@@ -22,9 +22,9 @@ permissions:
   contents: read
   packages: write
 
-concurrency:
-  group: 06-build-parallel-ghcr-${{ inputs.revision }}
-  cancel-in-progress: false
+# No concurrency group: a cancelled run must not block the next dispatch.
+  # (removed)
+  # (removed)
 
 env:
   REVISION: ${{ inputs.revision }}
