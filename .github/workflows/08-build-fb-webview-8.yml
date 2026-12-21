@@ -1,0 +1,146 @@
+name: 08-build-fb-webview-8
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_url:
+        description: "WebView start URL"
+        required: true
+        default: "https://m.facebook.com/"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: fb-webview-${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      SHARD: ${{ matrix.shard }}
+      START_URL: ${{ inputs.start_url }}
+    steps:
+      - name: Record start and build FB WebView APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          START_EPOCH=$(date +%s)
+          START_ISO=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "shard=$SHARD start_utc=$START_ISO start_epoch=$START_EPOCH run_id=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+          {
+            echo "### FB WebView shard $SHARD"
+            echo "- start_utc: $START_ISO"
+            echo "- start_epoch: $START_EPOCH"
+            echo "- start_url: $START_URL"
+          } >> "$GITHUB_STEP_SUMMARY"
+          case "$START_URL" in
+            https://*) ;;
+            *) echo "start_url must start with https://" >&2; exit 1 ;;
+          esac
+          case "$START_URL" in
+            *'"'*|*'\\'*|*' '*)
+              echo "start_url contains an unsupported character" >&2
+              exit 1
+              ;;
+          esac
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)
+          ANDROID_JAR=$(ls "$SDK"/platforms/android-*/android.jar | sort -V | tail -n 1)
+          echo "SDK=$SDK"
+          echo "BUILD_TOOLS=$BUILD_TOOLS"
+          echo "ANDROID_JAR=$ANDROID_JAR"
+          java -version
+          javac -version
+          WORK="$RUNNER_TEMP/fb-webview-$SHARD"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/src/com/example/fbwebview" "$WORK/classes" "$WORK/dex" "$GITHUB_WORKSPACE/out"
+          cat > "$WORK/AndroidManifest.xml" <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.fbwebview">
+            <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+            <uses-permission android:name="android.permission.INTERNET" />
+            <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+            <application android:label="FB WebView $SHARD" android:usesCleartextTraffic="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > "$WORK/src/com/example/fbwebview/MainActivity.java" <<EOF
+          package com.example.fbwebview;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          public class MainActivity extends Activity {
+              private WebView webView;
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  webView = new WebView(this);
+                  WebSettings settings = webView.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setLoadWithOverviewMode(true);
+                  settings.setUseWideViewPort(true);
+                  settings.setMediaPlaybackRequiresUserGesture(false);
+                  webView.setWebViewClient(new WebViewClient());
+                  webView.setWebChromeClient(new WebChromeClient());
+                  setContentView(webView);
+                  if (state == null) {
+                      webView.loadUrl("$START_URL");
+                  } else {
+                      webView.restoreState(state);
+                  }
+              }
+              @Override protected void onSaveInstanceState(Bundle outState) {
+                  super.onSaveInstanceState(outState);
+                  webView.saveState(outState);
+              }
+              @Override public void onBackPressed() {
+                  if (webView.canGoBack()) {
+                      webView.goBack();
+                  } else {
+                      super.onBackPressed();
+                  }
+              }
+          }
+          EOF
+          "$BUILD_TOOLS/aapt2" link -o "$WORK/unsigned.apk" -I "$ANDROID_JAR" --manifest "$WORK/AndroidManifest.xml" --min-sdk-version 24 --target-sdk-version 34 --version-code $((100 + SHARD)) --version-name "1.0.$SHARD"
+          javac -source 8 -target 8 -cp "$ANDROID_JAR" -d "$WORK/classes" "$WORK/src/com/example/fbwebview/MainActivity.java"
+          "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 24 --output "$WORK/dex" $(find "$WORK/classes" -name '*.class')
+          (cd "$WORK/dex" && zip -q "$WORK/unsigned.apk" classes.dex)
+          "$BUILD_TOOLS/zipalign" -p -f 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
+          keytool -genkeypair -keystore "$WORK/debug.keystore" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          APK="$GITHUB_WORKSPACE/out/fb-webview-shard-$SHARD.apk"
+          "$BUILD_TOOLS/apksigner" sign --ks "$WORK/debug.keystore" --ks-pass pass:android --key-pass pass:android --out "$APK" "$WORK/aligned.apk"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$APK"
+          END_EPOCH=$(date +%s)
+          END_ISO=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          ELAPSED=$((END_EPOCH - START_EPOCH))
+          ls -lh "$APK"
+          sha256sum "$APK" | tee "$APK.sha256"
+          echo "shard=$SHARD end_utc=$END_ISO end_epoch=$END_EPOCH elapsed_seconds=$ELAPSED"
+          {
+            echo "- end_utc: $END_ISO"
+            echo "- end_epoch: $END_EPOCH"
+            echo "- build_elapsed_seconds: $ELAPSED"
+            echo "- apk: fb-webview-shard-$SHARD.apk"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fb-webview-8-shard-${{ matrix.shard }}-${{ github.run_id }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
