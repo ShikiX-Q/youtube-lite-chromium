@@ -1,188 +1,130 @@
 name: 07-build-fb-parallel-ghcr
 
-# 06 = 03's build, but the 8 compile shards run as 8 PARALLEL jobs (each on
-# its own runner) instead of sequentially in one job, and the compiler cache
-# (sccache) is persisted in GHCR (no 10 GB Actions-cache cap / eviction).
+# Parallel Chromium build with sccache stored in GHCR (no 10GB Actions
+# cache cap). 8 shard jobs compile 1/8 of the objects each in parallel;
+# a link job then merges the caches and produces the APK.
 #
-# Why: 03 run #13 is compiling segment 10/16 after ~3.5 h in ONE job; a
-# single job is capped at 6 h, so a cold 16-segment build cannot finish.
-# Here wall-clock ~= fetch + slowest shard + link.
-#
-# Flow:
-#   fetch    - clone/sync Chromium ONCE, gn gen, push src+out tree to GHCR
-#              as an OCI artifact (oras). Skipped if already pushed.
-#   shard x8 - pull src tree, pull sccache from GHCR, compile 1/8 of the
-#              content_shell targets, push its sccache back to GHCR.
-#   link     - pull src + merge all 8 sccache slices, build content_shell
-#              (mostly cache hits + final link), upload APK, push merged
-#              sccache back to GHCR for the next run.
-#
-# This mirrors 03's proven recipe exactly (fetch android, checkout tag,
-# gclient sync --nohooks, install-build-deps, args.gn, autoninja
-# content_shell_apk). Only the caching/parallelism layer differs.
-# Cache image tags are namespaced by revision; nothing here touches 03's
-# Actions cache or its running job.
+# Cache image tags (all in ghcr.io/<owner>/youtube-lite-chromium-sccache):
+#   merged-<revision>          full cache from the last link job
+#   shard-<i>-<revision>       per-shard cache slices
+# Independent of 03-build: does not touch its cache or concurrency.
 
 on:
   workflow_dispatch:
     inputs:
       revision:
-        description: "Chromium revision/tag"
+        description: 'Chromium stable tag (e.g. 153.0.8010.37)'
         required: true
-        default: "153.0.8010.37"
+        default: '153.0.8010.37'
+        type: string
 
 permissions:
   contents: read
   packages: write
 
+# No concurrency limit: multiple runs may proceed in parallel.
+# (concurrency group is per-run, so it never blocks another run)
+concurrency:
+  group: build-parallel-ghcr-${{ github.run_id }}
+  cancel-in-progress: false
+
 env:
   REVISION: ${{ inputs.revision }}
   CACHE_IMAGE: ghcr.io/shikix-q/youtube-lite-chromium-sccache
-  SCCACHE_DIR: /home/runner/sccache
-  # sccache as a local disk cache (no server mode needed).
-  SCCACHE_CACHE_SIZE: "40G"
+  SCCACHE_DIR: /home/runner/.cache/sccache
+  SCCACHE_CACHE_SIZE: "12G"
+  SCCACHE_IDLE_TIMEOUT: "0"
+  GN_ARGS: >-
+    target_os="android" target_cpu="arm64" is_debug=false
+    is_official_build=true symbol_level=0 blink_symbol_level=0
+    use_remoteexec=false cc_wrapper="sccache" use_thin_lto=false
+    chrome_pgo_phase=0
 
 jobs:
-  # ---- 1) fetch Chromium once, publish src tree to GHCR ------------------
-  fetch:
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
-          df -h /
-
-      - name: Login to GHCR (oras)
-        run: |
-          curl -sL https://github.com/oras-project/oras/releases/download/v1.2.0/oras_1.2.0_linux_amd64.tar.gz | tar xz -C /tmp oras
-          echo "${{ secrets.GITHUB_TOKEN }}" | /tmp/oras login ghcr.io -u ${{ github.actor }} --password-stdin
-
-      - name: Check if src tree already in GHCR
-        id: srccheck
-        run: |
-          if /tmp/oras manifest fetch "$CACHE_IMAGE:src-$REVISION" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "src-$REVISION already present, skipping fetch"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Fetch Chromium + gn gen (03 recipe)
-        if: steps.srccheck.outputs.exists != 'true'
-        run: |
-          set -eux
-          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
-          export PATH="$HOME/depot_tools:$PATH"
-          mkdir -p "$HOME/chromium" && cd "$HOME/chromium"
-          fetch --nohooks --no-history android
-          cd src
-          git fetch --depth=1 origin "refs/tags/$REVISION:refs/tags/$REVISION" || true
-          git checkout "tags/$REVISION" || git checkout "$REVISION"
-          gclient sync --nohooks --no-history --shallow -D
-          sudo ./build/install-build-deps.sh --no-prompt || true
-          mkdir -p out/Default
-          cat > out/Default/args.gn <<'EOF'
-          target_os = "android"
-          target_cpu = "arm64"
-          is_debug = false
-          is_official_build = true
-          symbol_level = 0
-          blink_symbol_level = 0
-          use_remoteexec = false
-          cc_wrapper = "sccache"
-          EOF
-          gn gen out/Default
-          df -h /
-
-      - name: Push src tree to GHCR
-        if: steps.srccheck.outputs.exists != 'true'
-        run: |
-          set -eux
-          cd "$HOME/chromium"
-          # Drop .git (not needed to build; keeps artifact smaller).
-          tar --use-compress-program='zstd -T0 -3' \
-            --exclude='src/.git' --exclude='*/.git' \
-            -cf /tmp/src.tar.zst src
-          ls -lh /tmp/src.tar.zst
-          /tmp/oras push "$CACHE_IMAGE:src-$REVISION" \
-            /tmp/src.tar.zst:application/vnd.chromium.src.tar.zst
-
-  # ---- 2) compile shards in parallel -------------------------------------
   shard:
-    needs: fetch
-    runs-on: ubuntu-latest
+    name: shard ${{ matrix.shard }}/8
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
-      - uses: actions/checkout@v4
-
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/lib/node_modules || true
+          sudo docker image prune -af || true
           df -h /
 
-      - name: Install sccache + oras + depot_tools
-        run: |
-          set -eux
-          sudo apt-get update -qq && sudo apt-get install -y -qq zstd > /dev/null
-          curl -sL https://github.com/mozilla/sccache/releases/download/v0.8.2/sccache-v0.8.2-x86_64-unknown-linux-musl.tar.gz | tar xz -C /tmp
-          sudo install /tmp/sccache-v0.8.2-x86_64-unknown-linux-musl/sccache /usr/local/bin/sccache
-          curl -sL https://github.com/oras-project/oras/releases/download/v1.2.0/oras_1.2.0_linux_amd64.tar.gz | tar xz -C /tmp oras
-          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
-          echo "${{ secrets.GITHUB_TOKEN }}" | /tmp/oras login ghcr.io -u ${{ github.actor }} --password-stdin
-          sccache --version
+      - name: Login to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
 
-      - name: Pull src tree from GHCR
-        run: |
-          set -eux
-          mkdir -p "$HOME/chromium" /tmp/srcdl
-          /tmp/oras pull "$CACHE_IMAGE:src-$REVISION" -o /tmp/srcdl
-          tar --use-compress-program='zstd -d -T0' -xf /tmp/srcdl/src.tar.zst -C "$HOME/chromium"
-          rm -rf /tmp/srcdl
-          df -h /
-
-      - name: Pull sccache (merged, if exists)
+      - name: Restore sccache from GHCR (merged, else own shard slice)
         run: |
           mkdir -p "$SCCACHE_DIR"
-          if /tmp/oras pull "$CACHE_IMAGE:merged-$REVISION" -o /tmp/ccdl 2>/dev/null; then
-            tar --use-compress-program='zstd -d -T0' -xf /tmp/ccdl/sccache.tar.zst -C /home/runner || true
-            rm -rf /tmp/ccdl
-            echo "warm sccache restored"
-          else
-            echo "no merged sccache yet (cold start)"
-          fi
+          for TAG in "merged-$REVISION" "shard-${{ matrix.shard }}-$REVISION"; do
+            if docker pull "$CACHE_IMAGE:$TAG" 2>/dev/null; then
+              echo "restoring $TAG"
+              CID=$(docker create "$CACHE_IMAGE:$TAG")
+              docker cp "$CID:/cache/." "$SCCACHE_DIR/" || true
+              docker rm "$CID" >/dev/null
+              break
+            else
+              echo "$TAG not found"
+            fi
+          done
           du -sh "$SCCACHE_DIR" || true
+          df -h /
 
-      - name: Compile shard ${{ matrix.shard }}/8
+      - name: Install sccache
+        run: |
+          curl -fsSL https://github.com/mozilla/sccache/releases/download/v0.8.2/sccache-v0.8.2-x86_64-unknown-linux-musl.tar.gz -o /tmp/sccache.tar.gz
+          tar -xzf /tmp/sccache.tar.gz -C /tmp
+          sudo install /tmp/sccache-v0.8.2-x86_64-unknown-linux-musl/sccache /usr/local/bin/sccache
+          sccache --version
+          sccache --start-server || true
+          sccache --show-stats || true
+
+      - name: Fetch Chromium (gclient sync)
+        run: |
+          set -eux
+          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
+          echo "$HOME/depot_tools" >> "$GITHUB_PATH"
+          export PATH="$HOME/depot_tools:$PATH"
+          mkdir -p "$HOME/chromium" && cd "$HOME/chromium"
+          printf 'solutions = [{ "name": "src", "url": "https://chromium.googlesource.com/chromium/src.git", "managed": False, "custom_deps": {}, "custom_vars": {"checkout_android": True, "checkout_pgo_profiles": True} }]\ntarget_os = ["android"]\n' > .gclient
+          gclient sync --no-history --shallow --revision "src@refs/tags/$REVISION" -D
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          cd "$HOME/chromium/src"
+          sudo ./build/install-build-deps.sh --no-prompt --no-arm --no-nacl --no-chromeos-fonts || true
+          sudo ./build/install-build-deps-android.sh --no-prompt || true
+
+      - name: gn gen
+        run: |
+          cd "$HOME/chromium/src"
+          gn gen out/Release --args="$GN_ARGS"
+
+      - name: Compile shard ${{ matrix.shard }}/8 (warm sccache)
         run: |
           set -ux
           export PATH="$HOME/depot_tools:$PATH"
-          export SCCACHE_DIR="$SCCACHE_DIR"
           cd "$HOME/chromium/src"
-          sudo ./build/install-build-deps.sh --no-prompt || true
-          # Paths differ from the fetch runner; regenerate build files.
-          gn gen out/Default
-          # All compile targets under content_shell_apk, sliced 1/8.
-          autoninja -C out/Default -t targets all 2>/dev/null \
-            | grep -E ':(cxx|cc|rust)$' | cut -d: -f1 | sort -u > /tmp/all.txt || true
-          wc -l /tmp/all.txt
-          if [ -s /tmp/all.txt ]; then
-            awk -v s=${{ matrix.shard }} 'NR % 8 == s' /tmp/all.txt > /tmp/mine.txt
+          autoninja -C out/Release -t targets all 2>/dev/null | grep -E '\.o:' | cut -d: -f1 | sort -u > /tmp/objects.txt || true
+          TOTAL=$(wc -l < /tmp/objects.txt)
+          echo "total objects: $TOTAL"
+          if [ "$TOTAL" -gt 0 ]; then
+            awk -v s=${{ matrix.shard }} 'NR % 8 == s' /tmp/objects.txt > /tmp/shard.txt
           else
-            echo "target listing failed; building full target (sccache dedupes)"
-            echo "content_shell_apk" > /tmp/mine.txt
+            echo "object listing failed; falling back to full target"
+            echo "content_shell_apk" > /tmp/shard.txt
           fi
-          wc -l /tmp/mine.txt
-          # Slice failures are not fatal: link job builds whatever is missing.
-          xargs -a /tmp/mine.txt -r autoninja -C out/Default -k 0 || true
+          echo "shard ${{ matrix.shard }} warming sccache with $(wc -l < /tmp/shard.txt) objects"
+          # Not fatal if some objects fail here; the link job builds the rest.
+          # xargs batches keep the command line bounded.
+          xargs -a /tmp/shard.txt -r -n 200 autoninja -C out/Release -k 0 || true
           sccache --show-stats || true
           df -h /
 
@@ -191,87 +133,114 @@ jobs:
         run: |
           set -eux
           sccache --stop-server || true
-          cd /home/runner
-          tar --use-compress-program='zstd -T0 -3' -cf /tmp/sccache.tar.zst sccache
-          ls -lh /tmp/sccache.tar.zst
-          /tmp/oras push "$CACHE_IMAGE:shard-$REVISION-${{ matrix.shard }}" \
-            /tmp/sccache.tar.zst:application/vnd.sccache.tar.zst
+          du -sh "$SCCACHE_DIR" || true
+          rm -rf /tmp/ctx && mkdir -p /tmp/ctx
+          cp -a "$SCCACHE_DIR" /tmp/ctx/cache
+          printf 'FROM scratch\nLABEL org.opencontainers.image.source=https://github.com/ShikiX-Q/youtube-lite-chromium\nCOPY cache /cache\n' > /tmp/ctx/Dockerfile
+          docker build -t "$CACHE_IMAGE:shard-${{ matrix.shard }}-$REVISION" /tmp/ctx
+          docker push "$CACHE_IMAGE:shard-${{ matrix.shard }}-$REVISION"
 
-  # ---- 3) link + package --------------------------------------------------
   link:
-    needs: [fetch, shard]
-    if: always() && needs.fetch.result == 'success'
-    runs-on: ubuntu-latest
+    name: link + package
+    needs: shard
+    if: always()
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
-      - uses: actions/checkout@v4
-
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/lib/node_modules || true
+          sudo docker image prune -af || true
           df -h /
 
-      - name: Install sccache + oras + depot_tools
+      - name: Add swap (link step is memory-hungry)
         run: |
-          set -eux
-          sudo apt-get update -qq && sudo apt-get install -y -qq zstd > /dev/null
-          curl -sL https://github.com/mozilla/sccache/releases/download/v0.8.2/sccache-v0.8.2-x86_64-unknown-linux-musl.tar.gz | tar xz -C /tmp
-          sudo install /tmp/sccache-v0.8.2-x86_64-unknown-linux-musl/sccache /usr/local/bin/sccache
-          curl -sL https://github.com/oras-project/oras/releases/download/v1.2.0/oras_1.2.0_linux_amd64.tar.gz | tar xz -C /tmp oras
-          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
-          echo "${{ secrets.GITHUB_TOKEN }}" | /tmp/oras login ghcr.io -u ${{ github.actor }} --password-stdin
+          if [ ! -f /swapfile ]; then
+            sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile || true
+          fi
+          free -h
 
-      - name: Pull src tree from GHCR
-        run: |
-          set -eux
-          mkdir -p "$HOME/chromium" /tmp/srcdl
-          /tmp/oras pull "$CACHE_IMAGE:src-$REVISION" -o /tmp/srcdl
-          tar --use-compress-program='zstd -d -T0' -xf /tmp/srcdl/src.tar.zst -C "$HOME/chromium"
-          rm -rf /tmp/srcdl
-          df -h /
+      - name: Login to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
 
-      - name: Pull + merge sccache slices
+      - name: Restore + merge sccache slices from GHCR
         run: |
           mkdir -p "$SCCACHE_DIR"
-          for TAG in "merged-$REVISION" shard-$REVISION-0 shard-$REVISION-1 shard-$REVISION-2 shard-$REVISION-3 shard-$REVISION-4 shard-$REVISION-5 shard-$REVISION-6 shard-$REVISION-7; do
+          # Union-merge: sccache entries are content-addressed files, so
+          # overlaying slices on top of each other is safe.
+          for TAG in "merged-$REVISION" "shard-0-$REVISION" "shard-1-$REVISION" "shard-2-$REVISION" "shard-3-$REVISION" "shard-4-$REVISION" "shard-5-$REVISION" "shard-6-$REVISION" "shard-7-$REVISION"; do
             echo "== $TAG"
-            if /tmp/oras pull "$CACHE_IMAGE:$TAG" -o /tmp/ccdl 2>/dev/null; then
-              tar --use-compress-program='zstd -d -T0' -xf /tmp/ccdl/sccache.tar.zst -C /home/runner || true
-              rm -rf /tmp/ccdl
+            if docker pull "$CACHE_IMAGE:$TAG" 2>/dev/null; then
+              CID=$(docker create "$CACHE_IMAGE:$TAG")
+              docker cp "$CID:/cache/." "$SCCACHE_DIR/" || true
+              docker rm "$CID" >/dev/null
+              du -sh "$SCCACHE_DIR" || true
             else
               echo "  (none)"
             fi
           done
-          du -sh "$SCCACHE_DIR" || true
+          df -h /
 
-      - name: Build content_shell_apk (link + leftovers)
+      - name: Install sccache
+        run: |
+          curl -fsSL https://github.com/mozilla/sccache/releases/download/v0.8.2/sccache-v0.8.2-x86_64-unknown-linux-musl.tar.gz -o /tmp/sccache.tar.gz
+          tar -xzf /tmp/sccache.tar.gz -C /tmp
+          sudo install /tmp/sccache-v0.8.2-x86_64-unknown-linux-musl/sccache /usr/local/bin/sccache
+          sccache --version
+          sccache --start-server || true
+          sccache --show-stats || true
+
+      - name: Fetch Chromium (gclient sync)
+        run: |
+          set -eux
+          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
+          echo "$HOME/depot_tools" >> "$GITHUB_PATH"
+          export PATH="$HOME/depot_tools:$PATH"
+          mkdir -p "$HOME/chromium" && cd "$HOME/chromium"
+          printf 'solutions = [{ "name": "src", "url": "https://chromium.googlesource.com/chromium/src.git", "managed": False, "custom_deps": {}, "custom_vars": {"checkout_android": True, "checkout_pgo_profiles": True} }]\ntarget_os = ["android"]\n' > .gclient
+          gclient sync --no-history --shallow --revision "src@refs/tags/$REVISION" -D
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          cd "$HOME/chromium/src"
+          sudo ./build/install-build-deps.sh --no-prompt --no-arm --no-nacl --no-chromeos-fonts || true
+          sudo ./build/install-build-deps-android.sh --no-prompt || true
+
+      - name: gn gen
+        run: |
+          cd "$HOME/chromium/src"
+          gn gen out/Release --args="$GN_ARGS"
+
+      - name: Build content_shell_apk
         run: |
           set -eux
           export PATH="$HOME/depot_tools:$PATH"
-          export SCCACHE_DIR="$SCCACHE_DIR"
           cd "$HOME/chromium/src"
-          sudo ./build/install-build-deps.sh --no-prompt || true
-          gn gen out/Default
-          autoninja -C out/Default content_shell_apk
+          autoninja -C out/Release content_shell_apk
           sccache --show-stats || true
-          ls -lh out/Default/apks/
+          ls -lh out/Release/apks/
+          df -h /
 
       - name: Push merged sccache to GHCR
         if: always()
         run: |
           set -eux
           sccache --stop-server || true
-          cd /home/runner
-          tar --use-compress-program='zstd -T0 -3' -cf /tmp/sccache.tar.zst sccache
-          ls -lh /tmp/sccache.tar.zst
-          /tmp/oras push "$CACHE_IMAGE:merged-$REVISION" \
-            /tmp/sccache.tar.zst:application/vnd.sccache.tar.zst
+          du -sh "$SCCACHE_DIR" || true
+          rm -rf /tmp/ctx && mkdir -p /tmp/ctx
+          cp -a "$SCCACHE_DIR" /tmp/ctx/cache
+          printf 'FROM scratch\nLABEL org.opencontainers.image.source=https://github.com/ShikiX-Q/youtube-lite-chromium\nCOPY cache /cache\n' > /tmp/ctx/Dockerfile
+          docker build -t "$CACHE_IMAGE:merged-$REVISION" /tmp/ctx
+          docker push "$CACHE_IMAGE:merged-$REVISION"
 
       - name: Verify APK
         run: |
           set -eux
-          APK="$HOME/chromium/src/out/Default/apks/ContentShell.apk"
+          APK="$HOME/chromium/src/out/Release/apks/ContentShell.apk"
           ls -lh "$APK"
           file "$APK"
 
@@ -279,5 +248,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: content-shell-apk-fb-${{ inputs.revision }}
-          path: ~/chromium/src/out/Default/apks/ContentShell.apk
+          path: ~/chromium/src/out/Release/apks/ContentShell.apk
           retention-days: 30
