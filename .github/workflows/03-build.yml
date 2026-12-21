@@ -81,7 +81,17 @@ jobs:
       - name: GN gen
         run: |
           cd "$HOME/chromium/src"
-          gn gen out/YT --args='target_os="android" target_cpu="arm64" is_debug=false is_official_build=true symbol_level=0 blink_symbol_level=0 v8_symbol_level=0 use_sysroot=true is_component_build=false chrome_pgo_phase=0 v8_enable_builtins_profiling=false cc_wrapper="ccache"'
+          gn gen out/YT --args='target_os="android" target_cpu="arm64" is_debug=false is_official_build=true symbol_level=0 blink_symbol_level=0 v8_symbol_level=0 use_sysroot=true is_component_build=false chrome_pgo_phase=0 v8_enable_builtins_profiling=false cc_wrapper="ccache" use_clang_modules=false clang_use_chrome_plugins=false'
+      - name: Guard against -fmodules breaking ccache
+        run: |
+          set -euo pipefail
+          if grep -m 1 -q -- '-fmodules' ~/chromium/src/out/YT/build.ninja; then
+            echo "::error::-fmodules still in build.ninja; ccache would cache nothing"
+            grep -m 1 -- '-fmodules' ~/chromium/src/out/YT/build.ninja | cut -c1-500
+            exit 1
+          fi
+          echo "No -fmodules in build.ninja; ccache caching guard passed"
+
       - name: Build (segment ${{ inputs.segment }})
         id: build
         env:
