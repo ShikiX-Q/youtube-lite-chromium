@@ -23,7 +23,7 @@ jobs:
           dd if=/dev/urandom of=payload.bin bs=1M count=100
           ls -lh payload.bin
           stat -c%s payload.bin
-          printf 'FROM alpine:3.20\nCOPY payload.bin /payload.bin\n' > Dockerfile
+          printf 'FROM alpine:3.20\nLABEL org.opencontainers.image.source=https://github.com/ShikiX-Q/youtube-lite-chromium\nCOPY payload.bin /payload.bin\n' > Dockerfile
           cat Dockerfile
           docker build -t ghcr.io/shikix-q/yt-cache-test:latest .
           docker images ghcr.io/shikix-q/yt-cache-test:latest
