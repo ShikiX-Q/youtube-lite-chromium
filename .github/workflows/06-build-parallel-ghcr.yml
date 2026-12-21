@@ -188,7 +188,7 @@ jobs:
   link:
     name: link
     needs: shard
-if: ${{ always() && !cancelled() && needs.shard.result != 'cancelled' }}
+    if: always() && !cancelled() && needs.shard.result != 'cancelled'
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
