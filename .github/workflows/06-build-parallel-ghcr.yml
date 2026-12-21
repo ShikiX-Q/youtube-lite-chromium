@@ -139,7 +139,7 @@ jobs:
           set +e
           export PATH="$HOME/depot_tools:$PATH"
           cd ~/chromium/src
-          xargs -a /tmp/shard-objects.txt -d '\n' autoninja -C out/Release -k 0
+          xargs -a /tmp/shard-objects.txt -d '\n' env SISO_EXPERIMENTS=ignore-missing-targets autoninja -C out/Release -k 0
           code=$?
           sccache --show-stats || true
           echo "Shard ${{ matrix.shard }} build exit code: $code" >> "$GITHUB_STEP_SUMMARY"
