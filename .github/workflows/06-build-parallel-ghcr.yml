@@ -37,7 +37,7 @@ env:
   SCCACHE_DIR: /home/runner/.cache/sccache
   SCCACHE_CACHE_SIZE: 12G
   SCCACHE_IDLE_TIMEOUT: "0"
-  GN_ARGS: 'target_os="android" target_cpu="arm64" is_official_build=true is_debug=false symbol_level=0 blink_symbol_level=0 enable_nacl=false cc_wrapper="sccache" use_remoteexec=false treat_warnings_as_errors=false chrome_pgo_phase=0 use_clang_modules=false clang_use_chrome_plugins=false enable_extensions=false enable_printing=false'
+  GN_ARGS: 'target_os="android" target_cpu="arm64" is_official_build=true is_debug=false symbol_level=0 blink_symbol_level=0 enable_nacl=false cc_wrapper="sccache" use_remoteexec=false treat_warnings_as_errors=false chrome_pgo_phase=0 use_clang_modules=false clang_use_chrome_plugins=false '
 
 jobs:
   shard:
