@@ -37,7 +37,7 @@ env:
   SCCACHE_DIR: /home/runner/.cache/sccache
   SCCACHE_CACHE_SIZE: 12G
   SCCACHE_IDLE_TIMEOUT: "0"
-  GN_ARGS: 'target_os="android" target_cpu="arm64" is_official_build=true is_debug=false symbol_level=0 blink_symbol_level=0 enable_nacl=false cc_wrapper="sccache" use_remoteexec=false treat_warnings_as_errors=false chrome_pgo_phase=0 use_clang_modules=false clang_use_chrome_plugins=false enable_extensions=false enable_pdf=false enable_plugins=false enable_printing=false'
+  GN_ARGS: 'target_os="android" target_cpu="arm64" is_official_build=true is_debug=false symbol_level=0 blink_symbol_level=0 enable_nacl=false cc_wrapper="sccache" use_remoteexec=false treat_warnings_as_errors=false chrome_pgo_phase=0 use_clang_modules=false clang_use_chrome_plugins=false enable_extensions=false enable_printing=false'
 
 jobs:
   shard:
@@ -360,9 +360,9 @@ jobs:
           "$ZIPALIGN" -f 4 /tmp/slim.apk /tmp/aligned.apk
           rm -f /tmp/debug.keystore
           keytool -genkeypair -keystore /tmp/debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-          "$APKSIGNER" sign --ks /tmp/debug.keystore --ks-pass pass:android --key-pass pass:android --out "$HOME/artifacts/YouTubeLite-slim.apk" /tmp/aligned.apk
-          "$APKSIGNER" verify --verbose "$HOME/artifacts/YouTubeLite-slim.apk"
-          if [ "$APK" != "$HOME/artifacts/YouTubeLite-slim.apk" ]; then
+          "$APKSIGNER" sign --ks /tmp/debug.keystore --ks-pass pass:android --key-pass pass:android --out "$HOME/artifacts/YouTube.apk" /tmp/aligned.apk
+          "$APKSIGNER" verify --verbose "$HOME/artifacts/YouTube.apk"
+          if [ "$APK" != "$HOME/artifacts/YouTube.apk" ]; then
             rm -f "$APK"
           fi
           rm -f "$HOME/artifacts/ContentShell.apk"
@@ -372,7 +372,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: content-shell-apk-${{ inputs.revision }}
-          path: ~/artifacts/YouTubeLite-slim.apk
+          path: ~/artifacts/YouTube.apk
           if-no-files-found: warn
           retention-days: 30
 
