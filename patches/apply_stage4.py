@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""YT_STAGE4 v2 patch for Chromium content_shell (Android). Idempotent, fail loud.
+"""YT_STAGE4 v3 patch for Chromium content_shell (Android). Idempotent, fail loud.
 Run in Chromium src root before gn gen.
 Features: phone 50dp/portrait lock, tablet full height, m/www startup,
 JS injection (ad skip/hide, background keep-playing, tablet comments right,
@@ -19,7 +19,10 @@ if target is None:
 
 # ---- Manifest patch (all shell manifests; fail if none patched) ----
 patched_mf = 0
-for mf in ROOT.glob("content/shell/android/**/AndroidManifest.xml"):
+manifest_files = sorted(ROOT.glob("content/shell/android/**/AndroidManifest.xml*"))
+if not any("shell_apk" in str(m) for m in manifest_files):
+    sys.exit("FAIL: shell_apk AndroidManifest.xml.jinja2 not found")
+for mf in manifest_files:
     t = mf.read_text(errors="ignore")
     orig = t
     t = t.replace('extractNativeLibs="false"', 'extractNativeLibs="true"')
@@ -36,17 +39,21 @@ for mf in ROOT.glob("content/shell/android/**/AndroidManifest.xml"):
         mf.write_text(t); patched_mf += 1
         print(f"manifest patched {mf}")
 if patched_mf == 0:
-    print("WARN: no manifest changed (already patched?)")
+    # verify already-patched state, else fail loud
+    ok = any("supportsPictureInPicture" in m.read_text(errors="ignore")
+             for m in manifest_files if "shell_apk" in str(m))
+    if not ok:
+        sys.exit("FAIL: manifest not patched and PiP attr absent")
 
 s = target.read_text()
-if "YT_STAGE4_V2" in s:
+if "YT_STAGE4_V3" in s:
     print("already applied"); sys.exit(0)
 anchor = "setContentView(R.layout.content_shell_activity);"
 if anchor not in s:
     sys.exit("FAIL: setContentView anchor not found")
 
 JAVA = r'''
-    // YT_STAGE4_V2
+    // YT_STAGE4_V3
     private final android.os.Handler ytHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     private android.widget.TextView ytCapsule;
     private float ytDownX, ytDownY; private boolean ytGesture; private int ytStartVal;
@@ -74,7 +81,7 @@ JAVA = r'''
         + "}catch(e){}},500);})();";
     private void ytEval(String js) {
         try { WebContents wc = getActiveWebContents(); if (wc != null) wc.evaluateJavaScript(js, null); }
-        catch (Exception ignored) {}
+        catch (Throwable ignored) {}
     }
     private void ytShowCapsule(String text) {
         try {
@@ -94,9 +101,9 @@ JAVA = r'''
             ytHandler.removeCallbacksAndMessages("ytcap");
             ytHandler.postAtTime(() -> ytCapsule.setVisibility(android.view.View.GONE),
                     "ytcap", android.os.SystemClock.uptimeMillis() + 1200);
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
-    private void ytSetup() {
+    private void ytSetupImpl() {
         float density = getResources().getDisplayMetrics().density;
         int sw = getResources().getConfiguration().smallestScreenWidthDp;
         boolean tablet = sw >= 600;
@@ -111,6 +118,7 @@ JAVA = r'''
         }
         ytPipReceiver = new android.content.BroadcastReceiver() {
             @Override public void onReceive(android.content.Context c, android.content.Intent i) {
+              try {
                 int a = i.getIntExtra("a", 0);
                 if (a == 0) ytEval("var v=document.querySelector('video');if(v){v.paused?v.play():v.pause()}");
                 else if (a == 1) ytEval("var v=document.querySelector('video');if(v)v.currentTime-=10");
@@ -118,13 +126,18 @@ JAVA = r'''
                 else if (a == 3) { android.content.Intent f = new android.content.Intent(c, ContentShellActivity.class);
                     f.addFlags(android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT); c.startActivity(f); }
                 else if (a == 4) finish();
+              } catch (Throwable ignored) {}
             }
         };
         registerReceiver(ytPipReceiver, new android.content.IntentFilter(YT_PIP_ACTION),
                 android.content.Context.RECEIVER_NOT_EXPORTED);
         ytHandler.postDelayed(new Runnable() {
-            @Override public void run() { ytEval(YT_JS); ytHandler.postDelayed(this, 2000); }
+            @Override public void run() { try { ytEval(YT_JS); } catch (Throwable ignored) {}
+                ytHandler.postDelayed(this, 2000); }
         }, 1500);
+    }
+    private void ytSetup() {
+        try { ytSetupImpl(); } catch (Throwable ignored) {}
     }
     @Override public void onUserLeaveHint() {
         super.onUserLeaveHint();
@@ -147,7 +160,7 @@ JAVA = r'''
             android.app.PictureInPictureParams params = new android.app.PictureInPictureParams.Builder()
                     .setAspectRatio(new android.util.Rational(16, 9)).setActions(actions).build();
             enterPictureInPictureMode(params);
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
     @Override public boolean dispatchTouchEvent(android.view.MotionEvent e) {
         try {
@@ -193,7 +206,7 @@ JAVA = r'''
                     if (ytGesture) { ytGesture = false; return true; }
                     break;
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
         return super.dispatchTouchEvent(e);
     }
 '''

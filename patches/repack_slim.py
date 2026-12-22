@@ -5,7 +5,7 @@
 - drop libtest_trace_processor + old signatures
 Usage: repack_slim.py in.apk out.apk  (then zipalign + apksigner in CI)
 """
-import os, struct, sys, zipfile
+import os, struct, sys, zipfile, zlib
 
 def patch_manifest(data: bytes) -> bytes:
     data = bytearray(data)
@@ -39,6 +39,35 @@ def patch_manifest(data: bytes) -> bytes:
         off += size
     return bytes(data)
 
+def make_icon(size):
+    """Dark-red rounded square + white play triangle, pure-python PNG."""
+    raw = bytearray()
+    r = size * 0.22
+    for y in range(size):
+        raw.append(0)
+        for x in range(size):
+            # rounded corner mask (transparent outside)
+            cx = min(max(x, r), size - 1 - r); cy = min(max(y, r), size - 1 - r)
+            inside = (x - cx) ** 2 + (y - cy) ** 2 <= r * r
+            # play triangle
+            tx0, tx1 = size * 0.38, size * 0.72
+            half = (tx1 - x) / (tx1 - tx0) * size * 0.20 if tx0 <= x <= tx1 else -1
+            play = half >= 0 and abs(y - size / 2) <= half
+            if not inside:
+                raw += bytes((0, 0, 0, 0))
+            elif play:
+                raw += bytes((255, 255, 255, 255))
+            else:
+                raw += bytes((139, 0, 0, 255))  # dark red
+    def chunk(tag, data):
+        c = struct.pack('>I', len(data)) + tag + data
+        return c + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+    ihdr = struct.pack('>IIBBBBB', size, size, 8, 6, 0, 0, 0)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr)
+            + chunk(b'IDAT', zlib.compress(bytes(raw), 9)) + chunk(b'IEND', b''))
+
+ICON_SIZES = {'mdpi': 48, 'hdpi': 72, 'xhdpi': 96, 'xxhdpi': 144, 'xxxhdpi': 192}
+
 src, out = sys.argv[1], sys.argv[2]
 zin = zipfile.ZipFile(src)
 kept = dropped = 0
@@ -50,6 +79,11 @@ with zipfile.ZipFile(out, "w") as z:
         if n.startswith("META-INF/") and n.rsplit(".", 1)[-1] in ("SF", "RSA", "DSA", "MF"):
             dropped += 1; continue
         data = zin.read(n)
+        if n.startswith("res/mipmap-") and n.endswith("/app_icon"):
+            dens = n.split("-")[1]
+            if dens in ICON_SIZES:
+                data = make_icon(ICON_SIZES[dens])
+                print(f"icon replaced {n} {ICON_SIZES[dens]}px dark-red")
         if n == "AndroidManifest.xml":
             data = patch_manifest(data)
         if n == "resources.arsc":
