@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""YT_STAGE4 v4 (JS injection disabled for crash isolation) patch for Chromium content_shell (Android). Idempotent, fail loud.
+"""YT_STAGE4 v3 patch for Chromium content_shell (Android). Idempotent, fail loud.
 Run in Chromium src root before gn gen.
 Features: phone 50dp/portrait lock, tablet full height, m/www startup,
-JS injection DISABLED (ad/background/comments/preload off), brightness/volume edge gestures + capsule, system PiP
+JS injection (ad skip/hide, background keep-playing, tablet comments right,
+preload hints), brightness/volume edge gestures + capsule, system PiP
 (onUserLeaveHint, remote actions play-pause/seek/expand/close),
 manifest label=YouTube + supportsPictureInPicture + extractNativeLibs.
 """
@@ -45,19 +46,39 @@ if patched_mf == 0:
         sys.exit("FAIL: manifest not patched and PiP attr absent")
 
 s = target.read_text()
-if "YT_STAGE4_V4" in s:
+if "YT_STAGE4_V3" in s:
     print("already applied"); sys.exit(0)
 anchor = "setContentView(R.layout.content_shell_activity);"
 if anchor not in s:
     sys.exit("FAIL: setContentView anchor not found")
 
 JAVA = r'''
-    // YT_STAGE4_V4
+    // YT_STAGE4_V3
     private final android.os.Handler ytHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     private android.widget.TextView ytCapsule;
     private float ytDownX, ytDownY; private boolean ytGesture; private int ytStartVal;
     private android.content.BroadcastReceiver ytPipReceiver;
     private static final String YT_PIP_ACTION = "org.chromium.content_shell_apk.YT_PIP";
+    private static final String YT_JS =
+        "(function(){if(window.__ytLite)return;window.__ytLite=1;"
+        + "try{Object.defineProperty(document,'hidden',{get:function(){return false}});"
+        + "Object.defineProperty(document,'visibilityState',{get:function(){return 'visible'}});}catch(e){}"
+        + "var css=document.createElement('style');css.textContent="
+        + "'.ytp-ad-module,.ytp-ad-overlay-container,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,"
+        + "ytd-promoted-sparkles-web-renderer,.ad-showing .ytp-ad-text{display:none!important}"
+        + "@media(min-width:900px){#secondary{position:fixed!important;right:0;top:56px;width:360px;"
+        + "max-height:calc(100vh - 56px);overflow-y:auto;background:#0f0f0f;z-index:2000}"
+        + "#primary{max-width:calc(100vw - 380px)!important}}';"
+        + "(document.head||document.documentElement).appendChild(css);"
+        + "['dns-prefetch','preconnect'].forEach(function(r){var l=document.createElement('link');"
+        + "l.rel=r;l.href='https://www.youtube.com';document.head&&document.head.appendChild(l)});"
+        + "setInterval(function(){try{"
+        + "var b=document.querySelector('.ytp-ad-skip-button,.ytp-skip-ad-button');if(b)b.click();"
+        + "var ad=document.querySelector('.ad-showing video');"
+        + "if(ad){ad.muted=true;ad.playbackRate=16;if(isFinite(ad.duration))ad.currentTime=ad.duration;}"
+        + "var v=document.querySelector('video');"
+        + "if(v&&document.hidden===false&&v.paused&&window.__ytBg){v.play().catch(function(){});}"
+        + "}catch(e){}},500);})();";
     private void ytEval(String js) {
         try { WebContents wc = getActiveWebContents(); if (wc != null) wc.evaluateJavaScript(js, null); }
         catch (Throwable ignored) {}
@@ -110,7 +131,10 @@ JAVA = r'''
         };
         registerReceiver(ytPipReceiver, new android.content.IntentFilter(YT_PIP_ACTION),
                 android.content.Context.RECEIVER_NOT_EXPORTED);
-        // YT_JS injection disabled in v4 (crash isolation)
+        ytHandler.postDelayed(new Runnable() {
+            @Override public void run() { try { ytEval(YT_JS); } catch (Throwable ignored) {}
+                ytHandler.postDelayed(this, 2000); }
+        }, 1500);
     }
     private void ytSetup() {
         try { ytSetupImpl(); } catch (Throwable ignored) {}
@@ -118,6 +142,7 @@ JAVA = r'''
     @Override public void onUserLeaveHint() {
         super.onUserLeaveHint();
         try {
+            ytEval("window.__ytBg=1;");
             java.util.List<android.app.RemoteAction> actions = new java.util.ArrayList<>();
             String[] labels = {"播放/暫停", "快退", "快進", "放大", "關閉"};
             int[] icons = {android.R.drawable.ic_media_pause, android.R.drawable.ic_media_rew,
